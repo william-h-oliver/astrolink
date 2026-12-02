@@ -6,10 +6,134 @@ import pytest
 
 from astrolink import AstroLink
 from astrolink.fast_aggregate import (
+    _build_dedup_rank_csr_njit,
+    _scatter_edges_to_bins_njit,
     aggregate_ordered_pairs_uf_njit,
     aggregate_superlevel_from_knn,
     argsort_vertices_desc,
 )
+
+
+def _make_gaia_like_dataset(n_samples: int, seed: int = 42, dtype=np.float32):
+    """Realistic 6D (d_intrinsic=5) Milky Way background + embedded dense clusters."""
+    rng = np.random.default_rng(seed)
+    n_cl_total = int(0.08 * n_samples)
+    n_bg = n_samples - n_cl_total
+
+    bg_pos = rng.normal(0.0, [1.0, 1.0, 0.35], size=(n_bg, 3)).astype(dtype)
+    bg_vel = rng.normal(0.0, [1.5, 1.5, 0.9], size=(n_bg, 3)).astype(dtype)
+    bg = np.hstack([bg_pos, bg_vel])
+
+    n_clusters = max(10, min(200, n_samples // 2500))
+    cl_sizes = rng.multinomial(n_cl_total, np.ones(n_clusters) / n_clusters)
+    parts = [bg]
+    for sz in cl_sizes:
+        if sz == 0:
+            continue
+        center = rng.normal(0.0, [1.2, 1.2, 0.5, 1.6, 1.6, 1.0], size=6)
+        scale = rng.uniform(0.015, 0.06, size=6)
+        parts.append(rng.normal(center, scale, size=(int(sz), 6)).astype(dtype))
+
+    P = np.vstack(parts).astype(dtype, copy=False)
+    rng.shuffle(P, axis=0)
+    weights = rng.uniform(1.0, 2.5, size=n_samples).astype(dtype)
+    return P, weights
+
+
+def _parent_index_from_ids(ids: np.ndarray) -> dict[int, int]:
+    """Map each cluster index (excluding root 0) to its parent cluster index."""
+    id_to_idx = {str(cid): i for i, cid in enumerate(ids)}
+    parents: dict[int, int] = {}
+    for i, cid in enumerate(ids):
+        if i == 0:
+            continue
+        parent_id = str(cid).rsplit("-", 1)[0]
+        parents[i] = id_to_idx[parent_id]
+    return parents
+
+
+def _compare_catalogues(
+    ref: AstroLink,
+    new: AstroLink,
+    min_jaccard_thresh: float = 0.95,
+    sig_rtol: float = 0.08,
+    sig_atol: float = 0.35,
+):
+    """Compare two AstroLink catalogues on memberships, hierarchy, and significances."""
+    n_cl_ref = ref.clusters.shape[0]
+    n_cl_new = new.clusters.shape[0]
+    assert n_cl_ref == n_cl_new, f"Cluster count mismatch: ref={n_cl_ref} vs new={n_cl_new}"
+
+    # Root cluster matches trivially (index 0)
+    assert str(ref.ids[0]) == "1" and str(new.ids[0]) == "1"
+    assert np.isinf(ref.significances[0]) and np.isinf(new.significances[0])
+
+    # Match non-root clusters via maximum Jaccard overlap
+    sets_ref = [set(ref.ordering[int(c0) : int(c1)].tolist()) for c0, c1 in ref.clusters[1:]]
+    sets_new = [set(new.ordering[int(c0) : int(c1)].tolist()) for c0, c1 in new.clusters[1:]]
+
+    # Build bijection new_idx -> ref_idx (1-based cluster indices, with 0 -> 0)
+    new_to_ref = {0: 0}
+    used_ref: set[int] = set()
+    jaccards = []
+    for i_new, sn in enumerate(sets_new):
+        best_j = -1.0
+        best_r = -1
+        for i_ref, sr in enumerate(sets_ref):
+            if i_ref in used_ref:
+                continue
+            inter = len(sn & sr)
+            if inter == 0:
+                continue
+            j = inter / len(sn | sr)
+            if j > best_j:
+                best_j = j
+                best_r = i_ref
+        assert best_r != -1, f"Unmatched cluster index {i_new + 1}"
+        used_ref.add(best_r)
+        new_to_ref[i_new + 1] = best_r + 1
+        jaccards.append(best_j)
+
+    jacc_arr = np.asarray(jaccards, dtype=np.float64)
+    if jacc_arr.size > 0:
+        assert float(np.median(jacc_arr)) >= 0.999, f"Median Jaccard too low: {np.median(jacc_arr)}"
+        assert float(np.min(jacc_arr)) >= min_jaccard_thresh, (
+            f"Min Jaccard {np.min(jacc_arr):.6f} < {min_jaccard_thresh}"
+        )
+
+    # Verify hierarchy isomorphism: depth distribution & parent-child mapping
+    depths_ref = sorted(str(cid).count("-") for cid in ref.ids)
+    depths_new = sorted(str(cid).count("-") for cid in new.ids)
+    assert depths_ref == depths_new, f"Hierarchy depth mismatch: {depths_ref} vs {depths_new}"
+
+    par_ref = _parent_index_from_ids(ref.ids)
+    par_new = _parent_index_from_ids(new.ids)
+    for i_new in range(1, n_cl_new):
+        assert new_to_ref[par_new[i_new]] == par_ref[new_to_ref[i_new]], (
+            f"Parent mismatch for cluster {new.ids[i_new]}: "
+            f"new parent maps to {new_to_ref[par_new[i_new]]}, "
+            f"ref parent is {par_ref[new_to_ref[i_new]]}"
+        )
+
+    # Verify Beta fit parameters & matched cluster significances
+    assert np.allclose(new.pFit, ref.pFit, rtol=0.08, atol=0.15), (
+        f"pFit mismatch: new={new.pFit} vs ref={ref.pFit}"
+    )
+    for i_new in range(1, n_cl_new):
+        s_new = float(new.significances[i_new])
+        s_ref = float(ref.significances[new_to_ref[i_new]])
+        if np.isinf(s_ref) and np.isinf(s_new):
+            continue
+        if np.isfinite(s_ref) and np.isfinite(s_new):
+            assert np.isclose(s_new, s_ref, rtol=sig_rtol, atol=sig_atol), (
+                f"Significance mismatch for cluster {new.ids[i_new]}: new={s_new:.3f} vs ref={s_ref:.3f}"
+            )
+        else:
+            # One side hit numerical survival-function saturation (~38.45 sigma -> inf)
+            finite_val = s_ref if np.isfinite(s_ref) else s_new
+            assert finite_val > 15.0, (
+                f"Unexpected finite vs inf significance mismatch: new={s_new} vs ref={s_ref}"
+            )
 
 
 @pytest.mark.parametrize("flt_dtype", [np.float32, np.float64])
@@ -39,6 +163,9 @@ def test_parallel_radix_sort_desc(flt_dtype, idx_dtype):
 @pytest.mark.parametrize("flt_dtype", [np.float32, np.float64])
 @pytest.mark.parametrize("idx_dtype", [np.uint32, np.uint64])
 def test_superlevel_and_ordered_pairs_all_dtypes(flt_dtype, idx_dtype):
+    """Verify bit-for-bit equality between rank-indexed superlevel CSR and
+    ordered-pairs UF MST given identical edge tie-breaking, plus catalogue
+    equivalence under independent `edges.argsort()` tie-breaking."""
     rng = np.random.default_rng(11)
     P = np.vstack([
         rng.normal(0.0, 1.0, (4000, 3)),
@@ -51,24 +178,158 @@ def test_superlevel_and_ordered_pairs_all_dtypes(flt_dtype, idx_dtype):
     c.estimate_density_and_kNN()
     kNN = c.kNN.astype(idx_dtype)
     lr = c.logRho.astype(flt_dtype)
+    n_samples = lr.size
 
+    # 1. Run superlevel CSR path
     o_sl, g_sl, p_sl = aggregate_superlevel_from_knn(lr, kNN)
     assert o_sl.dtype == np.dtype(idx_dtype)
     assert g_sl.dtype == np.dtype(idx_dtype)
     assert p_sl.dtype == np.dtype(flt_dtype)
-    assert np.unique(o_sl).size == P.shape[0]
+    assert np.unique(o_sl).size == n_samples
     assert np.all(p_sl >= 0.0) and np.all(p_sl <= 1.0)
 
+    # 2. Extract exact edge sequence visited by the rank-indexed CSR and verify
+    #    BIT-FOR-BIT identity with aggregate_ordered_pairs_uf_njit
+    vo, rk, _ = argsort_vertices_desc(lr, idx_dtype)
+    n_bins = min(256, max(1, n_samples))
+    buf_lo, buf_hi, bin_ptr, bin_width = _scatter_edges_to_bins_njit(kNN, rk, n_bins)
+    hi_indptr, hi_len, hi_r = _build_dedup_rank_csr_njit(
+        buf_lo, buf_hi, bin_ptr, bin_width, n_samples, n_bins
+    )
+    n_csr_edges = int(hi_len.sum())
+    csr_pairs = np.empty((n_csr_edges, 2), dtype=idx_dtype)
+    pos = 0
+    for r_lo in range(n_samples):
+        elen = int(hi_len[r_lo])
+        if elen == 0:
+            continue
+        e0 = int(hi_indptr[r_lo])
+        v = vo[r_lo]
+        csr_pairs[pos : pos + elen, 0] = vo[hi_r[e0 : e0 + elen]]
+        csr_pairs[pos : pos + elen, 1] = v
+        pos += elen
+
+    o_uf_exact, g_uf_exact, p_uf_exact = aggregate_ordered_pairs_uf_njit(
+        lr,
+        csr_pairs,
+        idx_dtype(n_samples),
+        idx_dtype(0),
+        idx_dtype(1),
+        idx_dtype(2),
+        flt_dtype(0.0),
+    )
+    assert np.array_equal(o_sl, o_uf_exact)
+    assert np.array_equal(g_sl, g_uf_exact)
+    assert np.allclose(p_sl, p_uf_exact, atol=0.0, rtol=0.0)
+
+    # 3. Also verify end-to-end catalogue equivalence under independent
+    #    legacy `_make_graph_njit` + `edges.argsort()[::-1]` tie-breaking
     pairs, edges = c._make_graph_njit(lr, kNN)
     op = pairs[edges.argsort()[::-1]]
     o_uf, g_uf, p_uf = aggregate_ordered_pairs_uf_njit(
-        lr, op,
-        idx_dtype(lr.size), idx_dtype(0), idx_dtype(1), idx_dtype(2), flt_dtype(0.0),
+        lr,
+        op,
+        idx_dtype(n_samples),
+        idx_dtype(0),
+        idx_dtype(1),
+        idx_dtype(2),
+        flt_dtype(0.0),
     )
     assert o_uf.dtype == np.dtype(idx_dtype)
     assert g_uf.dtype == np.dtype(idx_dtype)
     assert p_uf.dtype == np.dtype(flt_dtype)
     assert np.all(p_uf >= 0.0) and np.all(p_uf <= 1.0)
+
+    c_sl = AstroLink(P, adaptive=0, S=3.5, workers=4)
+    c_sl.logRho, c_sl.ordering, c_sl.groups, c_sl.prominences = lr, o_sl, g_sl, p_sl
+    c_sl.compute_significances()
+    c_sl.extract_clusters()
+
+    c_uf = AstroLink(P, adaptive=0, S=3.5, workers=4)
+    c_uf.logRho, c_uf.ordering, c_uf.groups, c_uf.prominences = lr, o_uf, g_uf, p_uf
+    c_uf.compute_significances()
+    c_uf.extract_clusters()
+
+    _compare_catalogues(c_uf, c_sl, min_jaccard_thresh=0.99)
+
+
+@pytest.mark.parametrize(
+    "n_samples,flt_dtype,min_jacc",
+    [
+        (200_000, np.float64, 0.995),
+        (200_000, np.float32, 0.995),
+        (1_000_000, np.float32, 0.95),
+    ],
+)
+def test_gaia_like_catalogue_equivalence(n_samples, flt_dtype, min_jacc):
+    """Benchmark-scale (200k float64/float32 and 1M float32) end-to-end catalogue
+    equivalence test comparing final cluster memberships, hierarchy,
+    significances, and logRho between superlevel CSR and legacy ordered-pairs."""
+    P, weights = _make_gaia_like_dataset(n_samples, seed=42, dtype=flt_dtype)
+
+    # Run kNN + new fused weighted logRho once (shared input for fair comparison)
+    c_new = AstroLink(
+        P,
+        d_intrinsic=5,
+        weights=weights,
+        k_den=16,
+        adaptive=0,
+        S=3.5,
+        h_style=1,
+        workers=4,
+    )
+    c_new.transform_data()
+    c_new.estimate_density_and_kNN()
+    kNN_copy = c_new.kNN.copy()
+    lr_copy = c_new.logRho.copy()
+
+    # Check weighted logRho kernel against independent NumPy reference on a slice
+    rng = np.random.default_rng(99)
+    sqr_d = np.sort(rng.uniform(1e-3, 2.0, size=(512, 16)), axis=1)
+    idx_sub = rng.integers(0, n_samples, size=(512, 16), dtype=np.uint32)
+    out_fast = np.empty(512, dtype=flt_dtype)
+    AstroLink._compute_weighted_logRho_indexed_into_njit(
+        sqr_d, idx_sub, weights, 5, out_fast
+    )
+    w_sub = weights[idx_sub].astype(np.float64)
+    core = sqr_d[:, -1]
+    ref_lr = np.log((w_sub.sum(axis=1) - (w_sub * sqr_d).sum(axis=1) / core) / core ** (5 / 2))
+    lr_tol = 1e-12 if flt_dtype == np.float64 else 1e-5
+    assert np.allclose(out_fast, ref_lr.astype(flt_dtype), atol=lr_tol, rtol=lr_tol)
+
+    # Run new superlevel-CSR pipeline
+    c_new.aggregate()
+    c_new.compute_significances()
+    c_new.extract_clusters()
+
+    # Run legacy edge-materialization + argsort + ordered-pairs UF MST pipeline
+    c_ref = AstroLink(
+        P,
+        d_intrinsic=5,
+        weights=weights,
+        k_den=16,
+        adaptive=0,
+        S=3.5,
+        h_style=1,
+        workers=4,
+    )
+    c_ref.logRho = lr_copy
+    pairs, edges = c_ref._make_graph_njit(lr_copy, kNN_copy)
+    ordered_pairs = pairs[edges.argsort()[::-1]]
+    del pairs, edges, kNN_copy
+    if flt_dtype == np.float64:
+        c_ref.ordering, c_ref.groups, c_ref.prominences = c_ref._aggregate_njit_float64_uint32(
+            lr_copy, ordered_pairs
+        )
+    else:
+        c_ref.ordering, c_ref.groups, c_ref.prominences = c_ref._aggregate_njit_float32_uint32(
+            lr_copy, ordered_pairs
+        )
+    del ordered_pairs
+    c_ref.compute_significances()
+    c_ref.extract_clusters()
+
+    _compare_catalogues(c_ref, c_new, min_jaccard_thresh=min_jacc)
 
 
 def test_bug_a2_float32_matches_float64_noise_correction():

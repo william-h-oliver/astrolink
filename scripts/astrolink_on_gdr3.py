@@ -2209,7 +2209,13 @@ def prepare_Hunt2024_for_comparison(overwrite=False):
     clusters_path = os.path.join(AUXILLARY_CATALOGUES_PATH, "Hunt2024/clusters.dat.gz")
     df_clusters = load_cds_table(readme_path, clusters_path)
 
-    # Save the names, types, and snr of the clusters
+    # Sort by internal cluster ID (clusters.dat.gz is ordered by Name, whereas
+    # members.dat.gz and all downstream arrays index clusters by integer ID 0..N-1)
+    df_clusters = df_clusters.sort_values("ID").reset_index(drop=True)
+    if not np.array_equal(df_clusters["ID"].to_numpy(), np.arange(len(df_clusters))):
+        raise ValueError("Hunt & Reffert (2024) cluster IDs are not contiguous 0..N-1 after sorting.")
+
+    # Save the names, types, and snr of the clusters (indexed by ID)
     print("... saving cluster information")
     H24_clusters_names = df_clusters["Name"].to_numpy()  # Cluster names
     H24_clusters_types = df_clusters["Type"].to_numpy()  # Cluster types
@@ -4652,7 +4658,7 @@ def construct_final_astrolink_catalogues(overwrite=False):
 
     # Reorder source IDs in the same way as AstroLink results
     source_ids = gdr3_source_ids_subsample[ordering]
-    del gdr3_source_ids_subsample
+    del gdr3_source_ids_subsample, ordering
     gc.collect()
 
     # Comparison catalogues are stored in this order in the combined arrays
@@ -4666,17 +4672,18 @@ def construct_final_astrolink_catalogues(overwrite=False):
 
     # -------------------------------------------------------------------------
     # Construct deepest cluster assignment for every AstroLink input star
+    # (in AstroLink ordering space, matching `source_ids` above)
     # -------------------------------------------------------------------------
     print("... determining deepest AstroLink cluster for each star")
-    deepest_cluster_id = np.ones(
-        ordering.shape,
+    deepest_cluster_id = np.full(
+        source_ids.shape,
+        "1",
         dtype=astrolink_cluster_ids.dtype,
     )
 
     for clst, clst_id in zip(astrolink_clusters, astrolink_cluster_ids):
-        cluster_members = ordering[clst[0]:clst[1]]
-        deepest_cluster_id[cluster_members] = clst_id
-    del ordering, astrolink_clusters
+        deepest_cluster_id[clst[0]:clst[1]] = clst_id
+    del astrolink_clusters
     gc.collect()
 
     # Remove the background/noise cluster

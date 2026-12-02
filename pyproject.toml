@@ -31,7 +31,8 @@ dependencies = [
     "numba",
     "pykdtree",
     "scipy",
-    "scikit-learn",
+    "psutil",
+    "matplotlib",
 ]
 
 [project.optional-dependencies]

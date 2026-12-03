@@ -2007,10 +2007,14 @@ def compare_to_catalogue_helper(
                 # Record RPJ values for all clusters at the optimal significance (except background cluster)
                 if isOptimalSignificance:
                     # Crossmatching relative to this AstroLink cluster, i.e. what is the best matching catalogue cluster to the AstroLink clusters?
-                    best_match_boolean = np.argmax(single_RPJ[:, comparison_metric]) # Best catalogue match to this AstroLink cluster
-                    best_match_index   = unique_ids[best_match_boolean]
-                    catalogue_idx_optimalS[cluster_index] = best_match_index
-                    astrolink_rpj_optimalS[cluster_index] = single_RPJ[best_match_boolean]
+                    # Require a strictly positive comparison metric (matching the > 0 condition for the catalogue -> AstroLink
+                    # direction below) so overlaps consisting solely of P_mem < 0.5 non-members (R = P = J = 0) remain unmatched (-1).
+                    best_match_scores = single_RPJ[:, comparison_metric]
+                    if np.any(best_match_scores > 0):
+                        best_match_boolean = int(np.nanargmax(best_match_scores)) # Best catalogue match to this AstroLink cluster
+                        best_match_index   = unique_ids[best_match_boolean]
+                        catalogue_idx_optimalS[cluster_index] = best_match_index
+                        astrolink_rpj_optimalS[cluster_index] = single_RPJ[best_match_boolean]
 
                     # Crossmatching relative to the catalogue clusters, i.e. what is the best matching AstroLink cluster to the catalogue clusters?
                     better_matches_boolean = single_RPJ[:, comparison_metric] > catalogue_rpj_optimalS[unique_ids, comparison_metric] # Comparison under the chosen metric
@@ -4199,6 +4203,20 @@ def retrieve_relationship_classification(catalogue_idx, astrolink_idx):
 
     return relationship_classification
 
+def select_best_catalogue_indices(combined_astrolink_relationship_classification, combined_astrolink_rpj):
+    """
+    Select the best-matching comparison catalogue index for each AstroLink cluster
+    using Jaccard index (S_C = S_A), ensuring unmatched catalogues (H bit == 0) and
+    NaN scores cannot win argmax ties over a matched catalogue.
+    """
+    has_match = (combined_astrolink_relationship_classification & 8) != 0
+    scores = np.where(
+        has_match,
+        np.nan_to_num(combined_astrolink_rpj[:, :, 3], nan=-1.0),
+        -1.0,
+    )
+    return scores.argmax(axis=1)
+
 def construct_relationship_classifications(overwrite=False):
     """
     Calculates the structural relationship classifications between the AstroLink 
@@ -4396,7 +4414,10 @@ def plot_astrolink_clusters_by_structure_type_on_sky(overwrite=False):
 
     # Reduce the combined AstroLink cluster classification arrays to the best-matching catalogue/structure
     print("... reducing combined AstroLink cluster classification arrays to best-matching catalogue/structure")
-    best_catalogue = combined_astrolink_rpj[:, :, 3].argmax(axis=1)
+    best_catalogue = select_best_catalogue_indices(
+        combined_astrolink_relationship_classification,
+        combined_astrolink_rpj,
+    )
     rows = np.arange(combined_astrolink_rpj.shape[0])
     best_astrolink_relationship_classification = combined_astrolink_relationship_classification[rows, best_catalogue]
     best_astrolink_rpj = combined_astrolink_rpj[rows, best_catalogue]
@@ -4977,7 +4998,10 @@ def print_relationship_classification_table():
     combined_astrolink_rpj = np.load(os.path.join(OUTPUT_PATH, "combined_astrolink_rpj.npy"))  # (N_astrolink_clusters, N_catalogues, 5)
 
     # Reduce the combined AstroLink cluster classification arrays to the best-matching catalogue/structure for each AstroLink cluster
-    best_catalogue = combined_astrolink_rpj[:, :, 3].argmax(axis=1)  # (N_AstroLink_clusters,)
+    best_catalogue = select_best_catalogue_indices(
+        combined_astrolink_relationship_classification,
+        combined_astrolink_rpj,
+    )  # (N_AstroLink_clusters,)
     rows = np.arange(combined_astrolink_rpj.shape[0])
     best_astrolink_relationship_classification = combined_astrolink_relationship_classification[rows, best_catalogue] # (N_AstroLink_clusters,)
     best_astrolink_rpj = combined_astrolink_rpj[rows, best_catalogue] # (N_AstroLink_clusters, 5)

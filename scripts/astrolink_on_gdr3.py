@@ -85,7 +85,7 @@ RELATIVE_RADIAL_VELOCITY_RESCALE_FACTOR = 2.0**(-4 + STOCHASTIC_RUN * np.random.
 
 # AstroLink parameters
 KNN_FOR_ASTROLINK = 16  # Number of nearest neighbors that AstroLink uses to calculate local densities
-OPTIMAL_SIGMA_THRESHOLD = 3.5 + STOCHASTIC_RUN * np.random.normal(0, 0.1, 1)[0]  # Optimal significance threshold determined from prominence model fitting
+OPTIMAL_SIGMA_THRESHOLD = 3.8 + STOCHASTIC_RUN * np.random.normal(0, 0.1, 1)[0]  # Optimal significance threshold determined from prominence model fitting
 
 # Comparison parameters
 SIGMA_THRESHOLDS_FOR_COMPARISONS = np.linspace(2, 10, 81)  # Significance levels from 2 to 10 to be used when comparing to existing cluster catalogues

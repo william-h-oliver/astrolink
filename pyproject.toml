@@ -19,7 +19,7 @@ maintainers = [
     { name = "William Oliver", email = "william.hardie.oliver@gmail.com" },
 ]
 dynamic = ["version"]
-requires-python = ">=3.8"
+requires-python = ">=3.12"
 license = { text = "MIT" }
 classifiers = [
     "Programming Language :: Python :: 3",

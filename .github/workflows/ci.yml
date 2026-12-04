@@ -22,6 +22,13 @@ jobs:
         # Here, we are testing the oldest and the newest supported Python version.
         # If this is insufficient for your package, consider adding more versions.
         python-version: ["3.8", "3.12"]
+        # Test Python 3.8 on Ubuntu 24.04 (not available on latest)
+        exclude:
+          - os: ubuntu-latest
+            python-version: "3.8"
+        include:
+          - os: ubuntu-24.04
+            python-version: "3.8"
 
     steps:
     - name: Checkout repository
@@ -45,7 +52,7 @@ jobs:
 
   coverage:
     name: Coverage Testing
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-24.04
 
     steps:
     - name: Checkout repository

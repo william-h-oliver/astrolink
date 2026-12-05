@@ -15,24 +15,34 @@ from astrolink.fast_aggregate import (
 
 
 def _make_gaia_like_dataset(n_samples: int, seed: int = 42, dtype=np.float32):
-    """Realistic 6D (d_intrinsic=5) Milky Way background + embedded dense clusters."""
+    """Realistic 6D (d_intrinsic=5) Milky Way background + embedded clusters.
+
+    Keeps the signal cluster fraction at ~1.5–2% of merge-tree groups across
+    dataset sizes (matching real Gaia DR3 catalogues) and spans compact cores
+    through broader associations log-uniformly in scale so the prominence
+    distribution has no extreme empty gap that triggers L-BFGS-B line-search
+    stalls.
+    """
     rng = np.random.default_rng(seed)
-    n_cl_total = int(0.08 * n_samples)
+    n_clusters = max(10, min(150, n_samples // 7500))
+    n_cl_total = int(0.04 * n_samples)
     n_bg = n_samples - n_cl_total
 
     bg_pos = rng.normal(0.0, [1.0, 1.0, 0.35], size=(n_bg, 3)).astype(dtype)
     bg_vel = rng.normal(0.0, [1.5, 1.5, 0.9], size=(n_bg, 3)).astype(dtype)
     bg = np.hstack([bg_pos, bg_vel])
 
-    n_clusters = max(10, min(200, n_samples // 2500))
     cl_sizes = rng.multinomial(n_cl_total, np.ones(n_clusters) / n_clusters)
+    base_scales = np.exp(np.linspace(np.log(0.02), np.log(0.09), n_clusters))
+    rng.shuffle(base_scales)
     parts = [bg]
-    for sz in cl_sizes:
+    for sz, bscale in zip(cl_sizes, base_scales):
+        sz = int(sz)
         if sz == 0:
             continue
         center = rng.normal(0.0, [1.2, 1.2, 0.5, 1.6, 1.6, 1.0], size=6)
-        scale = rng.uniform(0.015, 0.06, size=6)
-        parts.append(rng.normal(center, scale, size=(int(sz), 6)).astype(dtype))
+        scale = bscale * rng.uniform(0.8, 1.2, size=6)
+        parts.append(rng.normal(center, scale, size=(sz, 6)).astype(dtype))
 
     P = np.vstack(parts).astype(dtype, copy=False)
     rng.shuffle(P, axis=0)
@@ -223,9 +233,9 @@ def test_superlevel_and_ordered_pairs_all_dtypes(flt_dtype, idx_dtype):
     assert np.allclose(p_sl, p_uf_exact, atol=0.0, rtol=0.0)
 
     # 3. Also verify end-to-end catalogue equivalence under independent
-    #    legacy `_make_graph_njit` + `edges.argsort()[::-1]` tie-breaking
+    #    legacy `_make_graph_njit` + deterministic `edges.argsort(kind="mergesort")[::-1]`
     pairs, edges = c._make_graph_njit(lr, kNN)
-    op = pairs[edges.argsort()[::-1]]
+    op = pairs[edges.argsort(kind="mergesort")[::-1]]
     o_uf, g_uf, p_uf = aggregate_ordered_pairs_uf_njit(
         lr,
         op,

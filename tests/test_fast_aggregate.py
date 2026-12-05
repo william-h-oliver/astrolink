@@ -223,9 +223,9 @@ def test_superlevel_and_ordered_pairs_all_dtypes(flt_dtype, idx_dtype):
     assert np.allclose(p_sl, p_uf_exact, atol=0.0, rtol=0.0)
 
     # 3. Also verify end-to-end catalogue equivalence under independent
-    #    legacy `_make_graph_njit` + `edges.argsort()[::-1]` tie-breaking
+    #    legacy `_make_graph_njit` + deterministic `edges.argsort(kind="mergesort")[::-1]`
     pairs, edges = c._make_graph_njit(lr, kNN)
-    op = pairs[edges.argsort()[::-1]]
+    op = pairs[edges.argsort(kind="mergesort")[::-1]]
     o_uf, g_uf, p_uf = aggregate_ordered_pairs_uf_njit(
         lr,
         op,
@@ -318,7 +318,7 @@ def test_gaia_like_catalogue_equivalence(n_samples, flt_dtype, min_jacc):
     )
     c_ref.logRho = lr_copy
     pairs, edges = c_ref._make_graph_njit(lr_copy, kNN_copy)
-    ordered_pairs = pairs[edges.argsort()[::-1]]
+    ordered_pairs = pairs[edges.argsort(kind="mergesort")[::-1]]
     del pairs, edges, kNN_copy
     if flt_dtype == np.float64:
         c_ref.ordering, c_ref.groups, c_ref.prominences = c_ref._aggregate_njit_float64_uint32(

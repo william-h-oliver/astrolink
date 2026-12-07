@@ -15,7 +15,7 @@ from numba import get_num_threads, njit, prange, set_num_threads
 import numpy as np
 from pykdtree.kdtree import KDTree
 from scipy.optimize import minimize
-from scipy.special import beta as beta_fun, betaln
+from scipy.special import beta as beta_fun, betaln, digamma
 from scipy.stats import norm, beta
 from psutil import virtual_memory
 
@@ -603,17 +603,85 @@ class AstroLink:
         midPoints, oneMinusMidPoints, widths, quantiles = modelArgs
         log_mid, log_1m_mid = self._precompute_beta_logs_njit(midPoints, oneMinusMidPoints, widths)
 
-        # Fit model (log-domain Beta PDF avoids underflow at large a, b and zero allocations)
-        sol = minimize(
-            self._wasserstein1_beta_log,
-            self.pFit,
-            args = (log_mid, log_1m_mid, widths, quantiles),
-            jac = '3-point',
-            bounds = tuple(modelBounds),
-            tol = tol,
+        # Fit model in linearly scaled coordinates u = p / scale so a (O(1)) and
+        # b (O(10-300)) have comparable Hessian conditioning, using exact
+        # single-pass analytic subgradients, adaptive subdivision for wide
+        # prominence gaps (preventing midpoint Riemann-sum under-integration),
+        # and a derivative-free Nelder-Mead fallback if L-BFGS-B aborts its
+        # line search at an L1 kink.
+        p0 = np.asarray(self.pFit, dtype = np.float64)
+        scale = np.maximum(p0, 1.0)
+        u0 = p0 / scale
+        u_bounds = (
+            (modelBounds[0][0] / scale[0], modelBounds[0][1]),
+            (modelBounds[1][0] / scale[1], modelBounds[1][1]),
         )
-        if sol.success: self.pFit = sol.x
-        else: self._printFunction('[Warning] Prominence model fitting failed to converge!', returnLine = False, urgent = True)
+
+        def _val_and_grad_u(u):
+            a = float(u[0] * scale[0])
+            b = float(u[1] * scale[1])
+            log_norm = float(betaln(a, b))
+            psi_ab = float(digamma(a + b))
+            d_a_norm = float(digamma(a)) - psi_ab
+            d_b_norm = float(digamma(b)) - psi_ab
+            w1, da, db = self._wasserstein1_beta_log_and_grad_njit(
+                a - 1.0, b - 1.0, log_norm, d_a_norm, d_b_norm,
+                midPoints, log_mid, log_1m_mid, widths, quantiles,
+            )
+            return w1, np.array([da * scale[0], db * scale[1]], dtype = np.float64)
+
+        def _val_only_u(u):
+            a = float(u[0] * scale[0])
+            b = float(u[1] * scale[1])
+            return self._wasserstein1_beta_log_accurate_njit(
+                a - 1.0, b - 1.0, float(betaln(a, b)),
+                midPoints, log_mid, log_1m_mid, widths, quantiles,
+            )
+
+        f0 = _val_only_u(u0)
+        sol = minimize(
+            _val_and_grad_u,
+            u0,
+            method = 'L-BFGS-B',
+            jac = True,
+            bounds = u_bounds,
+            options = {'ftol': min(tol * 1e-3, 1e-12), 'gtol': tol},
+        )
+        if np.all(np.isfinite(sol.x)) and sol.fun <= f0:
+            best_u = sol.x
+            best_f = float(sol.fun)
+        else:
+            best_u = u0
+            best_f = float(f0)
+
+        converged = bool(sol.success)
+        if not converged:
+            simplex = np.vstack((
+                best_u,
+                best_u + np.array([max(0.05 * best_u[0], 0.05), 0.0]),
+                best_u + np.array([0.0, max(0.05 * best_u[1], 0.05)]),
+            ))
+            sol_nm = minimize(
+                _val_only_u,
+                best_u,
+                method = 'Nelder-Mead',
+                bounds = u_bounds,
+                options = {
+                    'initial_simplex': simplex,
+                    'xatol': 1e-6,
+                    'fatol': min(tol * 1e-2, 1e-10),
+                    'maxiter': 500,
+                },
+            )
+            if np.all(np.isfinite(sol_nm.x)) and sol_nm.fun <= best_f:
+                best_u = sol_nm.x
+                best_f = float(sol_nm.fun)
+            converged = bool(sol_nm.success)
+
+        if converged or best_f < f0:
+            self.pFit = np.maximum(best_u * scale, np.array([modelBounds[0][0], modelBounds[1][0]], dtype = np.float64))
+        if not converged:
+            self._printFunction('[Warning] Prominence model fitting failed to converge!', returnLine = False, urgent = True)
         del modelArgs, modelBounds, tol, log_mid, log_1m_mid
 
         # Calculate statistical significance values
@@ -665,7 +733,7 @@ class AstroLink:
         return modelParams, modelArgs, modelBounds, tol
 
     @staticmethod
-    @njit(fastmath = True, parallel = True)
+    @njit(parallel = True)
     def _precompute_beta_logs_njit(midPoints, oneMinusMidPoints, widths):
         n = midPoints.size
         log_mid = np.empty(n, dtype = np.float64)
@@ -685,7 +753,7 @@ class AstroLink:
         )
 
     @staticmethod
-    @njit(fastmath = True)
+    @njit()
     def _wasserstein1_beta_log_njit(am1, bm1, log_norm, log_mid, log_1m_mid, widths, quantiles):
         cdf = 0.0
         w1 = 0.0
@@ -698,6 +766,94 @@ class AstroLink:
                 diff = cdf - quantiles[i]
                 w1 += (-diff if diff < 0.0 else diff) * w
         return w1
+
+    @staticmethod
+    @njit()
+    def _wasserstein1_beta_log_accurate_njit(
+        am1, bm1, log_norm, midPoints, log_mid, log_1m_mid, widths, quantiles
+    ):
+        cdf = 0.0
+        w1 = 0.0
+        n = widths.size
+        h_max = 1e-3
+        for i in range(n):
+            w = widths[i]
+            if w > 0.0:
+                if w <= h_max:
+                    pdf_w = np.exp(am1 * log_mid[i] + bm1 * log_1m_mid[i] - log_norm) * w
+                    cdf += pdf_w
+                    diff = cdf - quantiles[i]
+                    w1 += (-diff if diff < 0.0 else diff) * w
+                else:
+                    n_sub = int(np.ceil(w / h_max))
+                    dw = w / n_sub
+                    left = midPoints[i] - 0.5 * w
+                    qi = quantiles[i]
+                    for s in range(n_sub):
+                        m = left + (s + 0.5) * dw
+                        lm = np.log(m)
+                        l1m = np.log(1.0 - m)
+                        pdf_dw = np.exp(am1 * lm + bm1 * l1m - log_norm) * dw
+                        cdf += pdf_dw
+                        diff = cdf - qi
+                        w1 += (-diff if diff < 0.0 else diff) * dw
+        return w1
+
+    @staticmethod
+    @njit()
+    def _wasserstein1_beta_log_and_grad_njit(
+        am1, bm1, log_norm, d_a_norm, d_b_norm, midPoints, log_mid, log_1m_mid, widths, quantiles
+    ):
+        cdf = 0.0
+        dcdf_da = 0.0
+        dcdf_db = 0.0
+        w1 = 0.0
+        dw1_da = 0.0
+        dw1_db = 0.0
+        n = widths.size
+        h_max = 1e-3
+        for i in range(n):
+            w = widths[i]
+            if w > 0.0:
+                if w <= h_max:
+                    lm = log_mid[i]
+                    l1m = log_1m_mid[i]
+                    pdf_w = np.exp(am1 * lm + bm1 * l1m - log_norm) * w
+                    cdf += pdf_w
+                    dcdf_da += pdf_w * (lm - d_a_norm)
+                    dcdf_db += pdf_w * (l1m - d_b_norm)
+                    diff = cdf - quantiles[i]
+                    if diff > 0.0:
+                        w1 += diff * w
+                        dw1_da += w * dcdf_da
+                        dw1_db += w * dcdf_db
+                    elif diff < 0.0:
+                        w1 -= diff * w
+                        dw1_da -= w * dcdf_da
+                        dw1_db -= w * dcdf_db
+                else:
+                    n_sub = int(np.ceil(w / h_max))
+                    dw = w / n_sub
+                    left = midPoints[i] - 0.5 * w
+                    qi = quantiles[i]
+                    for s in range(n_sub):
+                        m = left + (s + 0.5) * dw
+                        lm = np.log(m)
+                        l1m = np.log(1.0 - m)
+                        pdf_dw = np.exp(am1 * lm + bm1 * l1m - log_norm) * dw
+                        cdf += pdf_dw
+                        dcdf_da += pdf_dw * (lm - d_a_norm)
+                        dcdf_db += pdf_dw * (l1m - d_b_norm)
+                        diff = cdf - qi
+                        if diff > 0.0:
+                            w1 += diff * dw
+                            dw1_da += dw * dcdf_da
+                            dw1_db += dw * dcdf_db
+                        elif diff < 0.0:
+                            w1 -= diff * dw
+                            dw1_da -= dw * dcdf_da
+                            dw1_db -= dw * dcdf_db
+        return w1, dw1_da, dw1_db
 
     def _wasserstein1_beta(self, p, midPoints, oneMinusMidPoints, widths, quantiles):
         return self._wasserstein1_beta_njit(p, midPoints, oneMinusMidPoints, widths, quantiles, beta_fun(p[0], p[1]))

@@ -1206,14 +1206,14 @@ def apply_astrolink_to_data(overwrite=False):
             nmw_batch = nmw[start:end]
             nsub_batch = nsub[start:end]
 
-            # Get Gamma shape parameters
+            # Get Gamma shape parameters for 1 + BetaPrime(n_mw - n_sub + 1, n_sub + 1)
             a = nsub_batch + 1
-            b = nmw_batch - nsub_batch - 1
+            b = np.maximum(nmw_batch - nsub_batch, 0.0) + 1
 
             # Sample from the Beta Prime distribution using its Gamma representation
             g1 = np.random.gamma(shape=b, scale=1.0)
             g2 = np.random.gamma(shape=a, scale=1.0)
-            weights[start:end] = 1 + (a * g1) / (b * g2)
+            weights[start:end] = 1 + g1 / g2
     else:
         weights = (nmw + 2) / (nsub + 2)  # Mode of the posterior distribution of S_total^{-1} ~ 1 + BetaPrime(n_mw - n_sub + 1, n_sub + 1)
     del nsub, nmw  # Free memory
